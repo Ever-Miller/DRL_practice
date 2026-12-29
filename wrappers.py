@@ -1,157 +1,91 @@
+"""Atari preprocessing: raw 210x160 colour frames -> stacks of 84x84 grey frames."""
+import collections
+
+import ale_py
 import cv2
 import gymnasium as gym
 import numpy as np
-import collections
-import ale_py
 
-class FireResetEnv(gym.Wrapper):
-    def __init__(self, env=None):
-        super(FireResetEnv, self).__init__(env)
-        assert env.unwrapped.get_action_meanings()[1] == 'FIRE'
-        assert len(env.unwrapped.get_action_meanings()) >= 3
-    
-    def step(self, action):
-        return self.env.step(action)
-    
-    def reset(self, *, seed=None, options=None):
-        self.env.reset()
-        obs, _, done, _, _ = self.env.step(1)
-        if done:
-            self.env.reset()
-        obs, _, done, _, _ = self.env.step(2)
-        if done:
-            self.env.reset()
-        return obs, None
-    
+gym.register_envs(ale_py)
+
 
 class MaxAndSkipEnv(gym.Wrapper):
-    def __init__(self, env=None, skip=4):
-        super(MaxAndSkipEnv, self).__init__(env)
-        self._obs_buffer = collections.deque(maxlen=2)
+    """Repeat each action `skip` times and return the pixel-wise max of the last
+    two frames, because Atari sprites can flicker on alternate frames."""
+
+    def __init__(self, env, skip=4):
+        super().__init__(env)
         self._skip = skip
-    
+
     def step(self, action):
         total_reward = 0.0
-        done = None
+        frames = collections.deque(maxlen=2)
         for _ in range(self._skip):
-            obs, reward, done, truncated, info = self.env.step(action)
-            self._obs_buffer.append(obs)
+            obs, reward, terminated, truncated, info = self.env.step(action)
+            frames.append(obs)
             total_reward += reward
-            if done:
+            if terminated or truncated:
                 break
-        
-        max_frame = np.max(np.stack(self._obs_buffer), axis=0)
-        return max_frame, total_reward, done, truncated, info
-    
+        return np.max(np.stack(frames), axis=0), total_reward, terminated, truncated, info
+
+
+class FireResetEnv(gym.Wrapper):
+    """Press FIRE after a reset, for games that wait for it to start."""
+
+    def __init__(self, env):
+        super().__init__(env)
+        assert env.unwrapped.get_action_meanings()[1] == "FIRE"
+        assert len(env.unwrapped.get_action_meanings()) >= 3
+
     def reset(self, *, seed=None, options=None):
-        self._obs_buffer.clear()
-        obs, _ = self.env.reset()
-        self._obs_buffer.append(obs)
-        return obs, _
+        self.env.reset(seed=seed, options=options)
+        for action in (1, 2):
+            obs, _, terminated, truncated, info = self.env.step(action)
+            if terminated or truncated:
+                obs, info = self.env.reset()
+        return obs, info
+
 
 class ProcessFrame84(gym.ObservationWrapper):
-    def __init__(self, env=None):
-        super(ProcessFrame84, self).__init__(env)
-        self.observation_space = gym.spaces.Box(
-            low=0, high=255, shape=(84, 84, 1), dtype=np.uint8)
-        
-    def observation(self, obs):
-        return ProcessFrame84.process(obs)
-    
-    @staticmethod
-    def process(frame):
-        if frame.size == 210 * 160 * 3:
-            img = np.reshape(frame, [210, 160, 3]).astype(
-                np.float32)
-        elif frame.size == 250 * 160 * 3:
-            img = np.reshape(frame, [250, 160, 3]).astype(
-                np.float32)
-        else:
-            assert False, "Unknown resolution."
-        img = img[:, :, 0] * 0.299 + img[:, :, 1] * 0.587 + \
-              img[:, :, 2] * 0.114
-        resized_screen = cv2.resize(
-            img, (84, 110), interpolation=cv2.INTER_AREA)
-        x_t = resized_screen[18:102, :]
-        x_t = np.reshape(x_t, [84, 84, 1])
-        return x_t.astype(np.uint8)
-    
-class ProcessFrame160(gym.ObservationWrapper):
-    def __init__(self, env=None):
-        super().__init__(env)
-        self.observation_space = gym.spaces.Box(
-            low=0, high=255, shape=(160, 160, 1), dtype=np.uint8)
-        
-    def observation(self, obs):
-        return ProcessFrame160.process(obs)
-    
-    @staticmethod
-    def process(frame):
-        if frame.size == 210 * 160 * 3:
-            img = np.reshape(frame, [210, 160, 3]).astype(
-                np.float32)
-        elif frame.size == 250 * 160 * 3:
-            img = np.reshape(frame, [250, 160, 3]).astype(
-                np.float32)
-            img = cv2.resize(img, (160, 210), interpolation=cv2.INTER_AREA)
-        else:
-            assert False, "Unknown resolution."
+    """Convert to grey, shrink, and crop to the 84x84 playing area."""
 
-        img = img[:, :, 0] * 0.299 + img[:, :, 1] * 0.587 + \
-              img[:, :, 2] * 0.114
-        img = img[34:194, :] 
-        x_t = np.reshape(img, (160, 160, 1)).astype(np.uint8)
-        return x_t
-    
-    
-class BufferWrapper(gym.ObservationWrapper):
-    def __init__(self, env, n_steps, dtype=np.float32):
-        super(BufferWrapper, self).__init__(env)
-        self.env = env
-        self.n_steps = n_steps
-        self.dtype = dtype
-        old_space = env.observation_space
-        self.observation_space = gym.spaces.Box(
-            old_space.low.repeat(n_steps, axis=0),
-            old_space.high.repeat(n_steps, axis=0), dtype=dtype)
-        
+    def __init__(self, env):
+        super().__init__(env)
+        self.observation_space = gym.spaces.Box(0, 255, (84, 84), np.uint8)
+
+    def observation(self, obs):
+        grey = obs.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+        small = cv2.resize(grey, (84, 110), interpolation=cv2.INTER_AREA)
+        return small[18:102].astype(np.uint8)
+
+
+class FrameStack(gym.ObservationWrapper):
+    """Return the last n frames, so the network can see which way things move."""
+
+    def __init__(self, env, n=4):
+        super().__init__(env)
+        self.frames = collections.deque(maxlen=n)
+        shape = (n, *env.observation_space.shape)
+        self.observation_space = gym.spaces.Box(0, 255, shape, np.uint8)
+
     def reset(self, *, seed=None, options=None):
         obs, info = self.env.reset(seed=seed, options=options)
-        self.buffer = np.zeros_like(
-            self.observation_space.low, dtype=self.dtype)
-        
-        for _ in range(self.n_steps):
-            self.buffer = self.observation(obs)
+        self.frames.extend([obs] * self.frames.maxlen)
+        return np.stack(self.frames), info
 
-        return self.buffer, info or {}
-    
-    def observation(self, observation):
-        self.buffer[:-1] = self.buffer[1:]
-        self.buffer[-1] = observation
-        return self.buffer
-    
-class ImageToPyTorch(gym.ObservationWrapper):
-    def __init__(self, env):
-        super(ImageToPyTorch, self).__init__(env)
-        old_shape = self.observation_space.shape
-        new_shape = (old_shape[-1], old_shape[0], old_shape[1])
-        self.observation_space = gym.spaces.Box(
-            low=0.0, high=1.0, shape=new_shape, dtype=np.float32)
-
-    def observation(self, observation):
-        return np.moveaxis(observation, 2, 0)
-    
-
-class ScaledFloatFrame(gym.ObservationWrapper):
     def observation(self, obs):
-        return np.array(obs).astype(np.float32) / 255.0
-    
+        self.frames.append(obs)
+        return np.stack(self.frames)
 
-def make_env(env_name, render_mode):
-    env = gym.make(env_name, render_mode=render_mode)
-    env = MaxAndSkipEnv(env)
+
+def make_env(env_name, render_mode=None, env_frameskip=1):
+    """env_frameskip is the skipping done inside the Atari emulator itself.
+
+    The ALE/...-v5 games skip 4 frames by default. MaxAndSkipEnv skips 4 more,
+    so leaving that default on means acting only once every 16 frames.
+    """
+    env = gym.make(env_name, render_mode=render_mode, frameskip=env_frameskip)
+    env = MaxAndSkipEnv(env, skip=4)
     env = FireResetEnv(env)
     env = ProcessFrame84(env)
-    env = ImageToPyTorch(env)
-    env = BufferWrapper(env, 4)
-    return ScaledFloatFrame(env)
+    return FrameStack(env, 4)

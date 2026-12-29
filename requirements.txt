@@ -1,0 +1,7 @@
+torch>=2.0
+gymnasium[atari,classic-control]>=1.0
+ale-py>=0.10
+numpy
+opencv-python
+imageio
+matplotlib
